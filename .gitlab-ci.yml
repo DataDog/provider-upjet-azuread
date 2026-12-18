@@ -1,0 +1,74 @@
+default:
+  tags: ["docker-in-docker:amd64"]
+  image: registry.ddbuild.io/images/nydus:v2.3.7
+
+variables:
+  BASE_IMAGE: "registry.ddbuild.io/images/base/gbi-distroless-root:release"
+
+stages:
+  - build
+
+build_provider:
+  stage: build
+  variables:
+    KUBERNETES_CPU_REQUEST: "8"
+    KUBERNETES_CPU_LIMIT: "16"
+    KUBERNETES_MEMORY_REQUEST: "24Gi"
+    KUBERNETES_MEMORY_LIMIT: "32Gi"
+  id_tokens:
+    DDSIGN_ID_TOKEN:
+      aud: image-integrity
+  rules:
+    - if: $CI_COMMIT_TAG
+  before_script:
+    - apt-get update && apt-get install -y make git wget
+    - git config --global url."https://oauth2:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"
+    - wget https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+    - tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz
+    - export PATH=/usr/local/go/bin:$PATH
+    - export GOTOOLCHAIN=local
+    - go version
+    - git submodule update --init --recursive
+  script:
+    - |
+      set -euxo pipefail
+      export PATH=/usr/local/go/bin:$PATH
+      export GOTOOLCHAIN=local
+      export GOFIPS140=v1.0.0
+      export PLATFORMS="linux_amd64 linux_arm64"
+      VERSION="$CI_COMMIT_TAG"
+      REG="registry.ddbuild.io"
+      IMAGE_NAME="provider-azuread"
+
+      echo "Building provider-upjet-azuread:${VERSION}"
+      echo "Registry: ${REG}"
+      echo "Base image: ${BASE_IMAGE}"
+
+      # Preserve the AzureAD runtime defaults in the custom Dockerfile.
+      cat > /tmp/Dockerfile.provider << EOF
+      FROM ${BASE_IMAGE}
+
+      ARG TARGETOS
+      ARG TARGETARCH
+
+      ENV USER_ID=65532
+
+      USER \${USER_ID}
+      EXPOSE 8080
+
+      ADD "bin/\${TARGETOS}_\${TARGETARCH}/provider" /usr/local/bin/provider
+
+      ENTRYPOINT ["provider"]
+      EOF
+
+      # Build runnable Crossplane package using the existing make system.
+      BUILD_ARGS="--file /tmp/Dockerfile.provider --label target=staging" \
+      XPKG_REG_ORGS_NO_PROMOTE="" \
+      XPKG_REG_ORGS="$REG" \
+      REGISTRY_ORGS="$REG" \
+      VERSION="$VERSION" \
+      make build.all publish BRANCH_NAME=main
+
+      # Sign the published image by immutable digest.
+      DIGEST=$(crane digest "${REG}/${IMAGE_NAME}:${VERSION}")
+      ddsign sign "${REG}/${IMAGE_NAME}:${VERSION}@${DIGEST}"
